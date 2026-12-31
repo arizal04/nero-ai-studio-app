@@ -19,7 +19,10 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.text.Editable
+import android.text.TextWatcher
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -37,8 +40,8 @@ import java.util.UUID
 import kotlin.concurrent.thread
 
 /**
- * NERO AI Studio v3 — ruang grup tim, pemantau limit 10 akun Muse,
- * dan chat per pekerja.
+ * NERO AI Studio v4 — grup chat tim gaya WhatsApp, info grup,
+ * pemantau limit 10 akun Muse, dan chat per pekerja.
  *
  * Data limit diambil dari resepsionis Cloudflare Worker GET /api/dashboard.
  * Layar grup memakai GET/POST /api/discussions dan
@@ -66,6 +69,13 @@ class MainActivity : Activity() {
     private val yellow = Color.parseColor("#F5C542")
     private val red = Color.parseColor("#F0544F")
     private val darkText = Color.parseColor("#10131A")
+    // Palet grup chat gaya WhatsApp (mode gelap).
+    private val waHeader = Color.parseColor("#1F2C34")
+    private val waChatBg = Color.parseColor("#0B141A")
+    private val waBubbleIn = Color.parseColor("#1F2C34")
+    private val waBubbleOut = Color.parseColor("#005C4B")
+    private val waGreen = Color.parseColor("#00A884")
+    private val waMuted = Color.parseColor("#8696A0")
 
     private var vpnDismissed = false
     private var lastData: JSONObject? = null
@@ -76,12 +86,14 @@ class MainActivity : Activity() {
     private var lastDiscussionDetail: JSONObject? = null
     private var currentDiscussionId: String? = null
     private var groupStatusMessage: String? = null
+    private var groupDraft = ""
+    private var lastGroupSignature = ""
     private var groupPolling = false
     private val groupPollRunnable = object : Runnable {
         override fun run() {
-            val id = currentDiscussionId ?: return
-            if (currentScreen != "groupDetail") return
-            loadDiscussionDetail(id)
+            if (currentScreen != "group") return
+            val id = currentDiscussionId
+            if (id != null) loadDiscussionDetail(id) else loadDiscussions()
             handler.postDelayed(this, POLL_INTERVAL_MS)
         }
     }
@@ -133,14 +145,16 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         loadCache()
+        // Layar pertama langsung grup chat, seperti membuka grup WhatsApp.
+        showGroup()
         if (SecureKeyStore.hasKey(this)) {
-            showMain()
             refresh()
+            loadDiscussions()
         } else {
-            statusMessage =
-                "Kunci admin belum diisi. Buka Pengaturan dan tempel kunci adminmu sekali, " +
-                    "setelah itu data pekerja tampil otomatis."
-            showMain()
+            groupStatusMessage =
+                "Kunci admin belum diisi. Ketuk menu ⋮ lalu Pengaturan dan " +
+                    "tempel kunci adminmu sekali, setelah itu grup tampil otomatis."
+            showGroup()
         }
     }
 
@@ -154,13 +168,7 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         when {
             currentChatWorker != null -> closeChat()
-            currentScreen == "groupDetail" -> {
-                currentDiscussionId = null
-                handler.removeCallbacks(groupPollRunnable)
-                showGroup()
-                loadDiscussions()
-            }
-            currentScreen != "main" -> showMain()
+            currentScreen != "group" -> showGroup()
             else -> {
                 @Suppress("DEPRECATION")
                 super.onBackPressed()
@@ -183,6 +191,10 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(20), dp(16), dp(24))
         }
 
+        root.addView(pillButton("←  Kembali ke grup", cardBgSoft, textMain) {
+            showGroup()
+        })
+        root.addView(spacer(12))
         root.addView(headerCard())
         root.addView(spacer(14))
 
@@ -296,8 +308,8 @@ class MainActivity : Activity() {
     private fun showPlusMenu() {
         val workers = parseWorkers(lastData)
         val options = arrayOf(
-            "👥  Buka ruang grup",
-            "➕  Diskusi grup baru",
+            "💬  Buka grup chat",
+            "👥  Minta semua menjawab (diskusi baru)",
             "🧑  Tambahkan akun",
             "↻  Segarkan data",
             "⚙  Pengaturan kunci admin"
@@ -307,7 +319,7 @@ class MainActivity : Activity() {
             .setItems(options) { _, which ->
                 when (which) {
                     0 -> { showGroup(); loadDiscussions() }
-                    1 -> { showGroup(); showCreateDiscussion() }
+                    1 -> showCreateDiscussion()
                     2 -> showAddAccount(workers)
                     3 -> { refresh(); loadDiscussions() }
                     4 -> showSettings()
@@ -331,7 +343,7 @@ class MainActivity : Activity() {
         box.addView(spacer(10))
         box.addView(pillButton("✓  VPN sudah aktif", accent, darkText) {
             vpnDismissed = true
-            showMain()
+            showGroup()
         })
         return box
     }
@@ -502,20 +514,8 @@ class MainActivity : Activity() {
         val frame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(84), dp(84))
         }
-        val circle = GradientDrawable(
-            GradientDrawable.Orientation.TL_BR,
-            intArrayOf(slotColor, darken(slotColor))
-        ).apply {
-            shape = GradientDrawable.OVAL
-            setStroke(dp(3), Color.WHITE)
-        }
-        val face = TextView(this).apply {
-            text = if (worker.registered) animalFor(worker) else "➕"
-            textSize = 38f
-            gravity = Gravity.CENTER
-            background = circle
-            layoutParams = FrameLayout.LayoutParams(dp(84), dp(84))
-        }
+        val face = avatarView(worker, 84)
+        face.layoutParams = FrameLayout.LayoutParams(dp(84), dp(84))
         frame.addView(face)
 
         // Lencana persentase sisa limit menempel di avatar.
@@ -640,7 +640,7 @@ class MainActivity : Activity() {
         box.isClickable = true
         box.isFocusable = true
         box.setOnClickListener { showGroup(); loadDiscussions() }
-        box.addView(text("👥  Ruang Grup Tim", 18f, textMain, true))
+        box.addView(text("💬  Grup Chat Tim", 18f, textMain, true))
         box.addView(spacer(4))
         box.addView(
             text(
@@ -651,7 +651,7 @@ class MainActivity : Activity() {
             )
         )
         box.addView(spacer(10))
-        box.addView(pillButton("💬  Buka ruang grup", accent, darkText) { showGroup(); loadDiscussions() })
+        box.addView(pillButton("💬  Buka grup chat", accent, darkText) { showGroup(); loadDiscussions() })
         return box
     }
 
@@ -711,119 +711,437 @@ class MainActivity : Activity() {
         return box
     }
 
+    // ---------- Grup chat tim (gaya grup WhatsApp) ----------
+    //
+    // Layar pertama aplikasi: satu ruang grup seperti grup WhatsApp.
+    // Pengguna tinggal menulis pesan; pesan diteruskan ke diskusi grup
+    // terakhir di resepsionis (POST /api/discussions/{id}/messages),
+    // atau membuat diskusi baru (POST /api/discussions) bila belum ada.
+    // Tanpa @nama, resepsionis memilih peserta yang limitnya paling
+    // aman untuk menjawab; dengan @nama, anggota itu yang dipanggil.
+    // Menu "Minta semua menjawab" membuat diskusi baru tempat semua
+    // peserta bergiliran bicara lalu koordinator menyimpulkan.
+    // Balasan menunggu jadwal pekerja sekitar tiap 15 menit, jadi
+    // tidak seketika dan tidak bersamaan.
+
     private fun showGroup() {
         currentScreen = "group"
+        currentChatWorker = null
+        handler.removeCallbacks(pollRunnable)
+
+        val workers = parseWorkers(lastData)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(waChatBg)
+        }
+        root.addView(groupHeader(workers))
+
+        if (!vpnDismissed) {
+            root.addView(vpnStrip())
+        }
+
+        val messageBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(6))
+        }
+        val detail = lastDiscussionDetail
+        val messages = detail?.optJSONArray("messages")
+        if (messages == null || messages.length() == 0) {
+            messageBox.addView(
+                systemBubble(
+                    "👋 Selamat datang di grup NERO AI Studio!\n\n" +
+                        "Tulis saja apa yang kamu mau di bawah. AI yang " +
+                        "limitnya paling aman akan menjawab, atau panggil " +
+                        "anggota tertentu dengan @nama, misalnya @Yuki.\n\n" +
+                        "⏳ Balasan menunggu jadwal tiap AI, sekitar tiap " +
+                        "15 menit, jadi tidak seketika."
+                )
+            )
+        } else {
+            var lastDate = ""
+            for (i in 0 until messages.length()) {
+                val item = messages.optJSONObject(i) ?: continue
+                val date = formatMessageDate(item.optString("created_at", ""))
+                if (date.isNotEmpty() && date != lastDate) {
+                    lastDate = date
+                    messageBox.addView(dateChip(date))
+                    messageBox.addView(spacer(8))
+                }
+                messageBox.addView(groupMessageBubble(item, workers))
+                messageBox.addView(spacer(6))
+            }
+        }
+        groupStatusMessage?.let {
+            messageBox.addView(spacer(4))
+            messageBox.addView(systemBubble(it))
+        }
+        pendingReplyLabel(detail, workers)?.let {
+            messageBox.addView(spacer(4))
+            messageBox.addView(systemBubble(it))
+        }
+
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            setBackgroundColor(waChatBg)
+            addView(messageBox)
+        }
+        root.addView(scroll)
+
+        // Kotak tulis membulat + tombol kirim bulat, seperti WhatsApp.
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+            setPadding(dp(8), dp(6), dp(8), dp(10))
+            setBackgroundColor(waChatBg)
+        }
+        val input = EditText(this).apply {
+            hint = "Ketik pesan"
+            setTextColor(textMain)
+            setHintTextColor(waMuted)
+            textSize = 16f
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            maxLines = 5
+            background = GradientDrawable().apply {
+                cornerRadius = dp(26).toFloat()
+                setColor(waBubbleIn)
+            }
+            setPadding(dp(18), dp(12), dp(18), dp(12))
+            layoutParams = weightParams(1f)
+            if (groupDraft.isNotEmpty()) {
+                setText(groupDraft)
+                setSelection(groupDraft.length)
+            }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(
+                    s: CharSequence?, start: Int, count: Int, after: Int
+                ) = Unit
+
+                override fun onTextChanged(
+                    s: CharSequence?, start: Int, before: Int, count: Int
+                ) {
+                    groupDraft = s?.toString().orEmpty()
+                }
+
+                override fun afterTextChanged(s: Editable?) = Unit
+            })
+        }
+        inputRow.addView(input)
+        inputRow.addView(spacerHorizontal(8))
+        inputRow.addView(TextView(this).apply {
+            text = "➤"
+            textSize = 22f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(waGreen)
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(52), dp(52))
+            contentDescription = "Kirim pesan ke grup"
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                val value = input.text.toString().trim()
+                if (value.isEmpty()) {
+                    toast("Pesan masih kosong.")
+                } else {
+                    groupDraft = ""
+                    input.setText("")
+                    sendGroupMessage(value)
+                }
+            }
+        })
+        root.addView(inputRow)
+
+        setContentView(root)
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        startGroupPolling()
+    }
+
+    private fun groupHeader(workers: List<WorkerInfo>): View {
+        val registered = workers.filter { it.registered }
+        val online = registered.count { it.online }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(waHeader)
+            setPadding(dp(10), dp(10), dp(6), dp(10))
+        }
+        val titleArea = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = weightParams(1f)
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Info grup NERO AI Studio"
+            setOnClickListener { showGroupInfo() }
+        }
+        titleArea.addView(groupAvatarView(46))
+        titleArea.addView(spacerHorizontal(10))
+        val titles = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = weightParams(1f)
+        }
+        titles.addView(text("NERO AI Studio", 18f, textMain, true))
+        val names = (listOf("Kamu") + registered.map { it.name })
+            .joinToString(", ")
+        titles.addView(
+            text(
+                if (registered.isEmpty()) "ketuk untuk info grup"
+                else "$names • $online online",
+                12f, waMuted
+            ).apply {
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }
+        )
+        titleArea.addView(titles)
+        bar.addView(titleArea)
+        bar.addView(headerIcon("+", "Opsi tambah") { showPlusMenu() })
+        bar.addView(headerIcon("⋮", "Menu grup") { showGroupMenu() })
+        return bar
+    }
+
+    private fun headerIcon(label: String, description: String, action: () -> Unit): View =
+        TextView(this).apply {
+            text = label
+            textSize = 24f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(textMain)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(48))
+            contentDescription = description
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { action() }
+        }
+
+    private fun vpnStrip(): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#182229"))
+            setPadding(dp(14), dp(8), dp(8), dp(8))
+        }
+        row.addView(
+            text(
+                "🛡️ VPN Belum aktif — aplikasi tidak bisa memastikan " +
+                    "status VPN. Periksa VPN-mu sebelum memakai video generator.",
+                12f, waMuted
+            ).apply { layoutParams = weightParams(1f) }
+        )
+        row.addView(TextView(this).apply {
+            text = "✕"
+            textSize = 16f
+            setTextColor(waMuted)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            contentDescription = "Tutup pemberitahuan VPN"
+            isClickable = true
+            setOnClickListener {
+                vpnDismissed = true
+                showGroup()
+            }
+        })
+        return row
+    }
+
+    private fun showGroupMenu() {
+        val options = arrayOf(
+            "ℹ️  Info grup",
+            "👥  Minta semua menjawab (diskusi baru)",
+            "💾  Simpan hasil diskusi",
+            "↻  Segarkan",
+            "📊  Dashboard limit",
+            "⚙  Pengaturan kunci admin"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("NERO AI Studio")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> showGroupInfo()
+                    1 -> showCreateDiscussion()
+                    2 -> saveDiscussionToDevice()
+                    3 -> {
+                        refresh()
+                        currentDiscussionId?.let {
+                            loadDiscussionDetail(it, manual = true)
+                        } ?: loadDiscussions()
+                    }
+                    4 -> showMain()
+                    5 -> showSettings()
+                }
+            }
+            .show()
+    }
+
+    // ---------- Info grup (ketuk header grup) ----------
+
+    private fun showGroupInfo() {
+        currentScreen = "groupInfo"
         currentChatWorker = null
         handler.removeCallbacks(pollRunnable)
         handler.removeCallbacks(groupPollRunnable)
 
         val workers = parseWorkers(lastData)
+        val registered = workers.filter { it.registered }
+        val coordinatorId = lastDiscussionDetail
+            ?.optJSONObject("discussion")
+            ?.optString("coordinator_worker_id", "")
+            ?.ifEmpty { null }
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(bg)
-            setPadding(dp(16), dp(20), dp(16), dp(24))
+            setBackgroundColor(waChatBg)
+            setPadding(dp(16), dp(14), dp(16), dp(24))
         }
-
-        val header = LinearLayout(this).apply {
+        val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        header.addView(pillButton("←", cardBgSoft, textMain) { showMain() })
-        header.addView(spacerHorizontal(10))
-        val titleBox = LinearLayout(this).apply {
+        topBar.addView(headerIcon("←", "Kembali ke grup") { showGroup() })
+        topBar.addView(text("Info grup", 18f, textMain, true))
+        root.addView(topBar)
+        root.addView(spacer(18))
+
+        val center = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = weightParams(1f)
+            gravity = Gravity.CENTER_HORIZONTAL
         }
-        titleBox.addView(text("👥 Ruang Grup", 24f, textMain, true))
-        titleBox.addView(
+        center.addView(groupAvatarView(120))
+        center.addView(spacer(12))
+        center.addView(text("NERO AI Studio", 24f, textMain, true))
+        center.addView(spacer(4))
+        center.addView(
             text(
-                "${workers.count { it.registered }} dari 10 AI terhubung • " +
-                    "ketuk avatar untuk chat pribadi",
-                12f, textMuted
+                "Grup • ${registered.size + 1} anggota " +
+                    "(${registered.size} AI + kamu, kapasitas 10 AI)",
+                13f, waMuted
             )
         )
-        header.addView(titleBox)
-        header.addView(plusButton { showPlusMenu() })
-        root.addView(header)
-        root.addView(spacer(14))
+        center.addView(spacer(10))
+        center.addView(
+            text(
+                "Tim AI kamu dalam satu grup. Tulis tugas atau pertanyaan, " +
+                    "AI menjawab bergiliran sesuai sisa limit, saling " +
+                    "mengkritik, lalu koordinator menyimpulkan hasilnya.",
+                14f, textMain
+            ).apply { gravity = Gravity.CENTER }
+        )
+        root.addView(center)
+        root.addView(spacer(20))
 
-        // Deretan anggota: nama di atas avatar, lencana limit di avatar.
-        val strip = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
+        root.addView(infoActionRow("↻", "Segarkan data") {
+            refresh()
+            loadDiscussions()
+            toast("Mengambil data terbaru...")
+        })
+        root.addView(infoActionRow("👥", "Minta semua menjawab (diskusi baru)") {
+            showCreateDiscussion()
+        })
+        root.addView(infoActionRow("➕", "Tambahkan akun") {
+            showAddAccount(workers)
+        })
+        root.addView(infoActionRow("💾", "Simpan hasil diskusi ke Download") {
+            saveDiscussionToDevice()
+        })
+        root.addView(infoActionRow("📊", "Dashboard limit & antrean tugas") {
+            showMain()
+        })
+        root.addView(infoActionRow("⚙", "Pengaturan kunci admin") {
+            showSettings()
+        })
+        root.addView(spacer(18))
+
+        root.addView(
+            text("${registered.size + 1} anggota", 15f, waGreen, true)
+        )
+        root.addView(spacer(8))
+        root.addView(youInfoRow())
         for (worker in workers) {
-            strip.addView(memberStripCard(worker))
-            strip.addView(spacerHorizontal(10))
+            root.addView(memberInfoRow(worker, coordinatorId))
         }
-        val stripScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(strip)
-        }
-        root.addView(stripScroll)
         root.addView(spacer(14))
-
+        root.addView(adminCard(workers))
+        root.addView(spacer(12))
         root.addView(taskQueueCard())
         root.addView(spacer(12))
-
-        val buttonRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        buttonRow.addView(
-            pillButton("➕  Diskusi baru", accent, darkText) { showCreateDiscussion() },
-            weightParams(1f)
-        )
-        buttonRow.addView(spacerHorizontal(10))
-        buttonRow.addView(
-            pillButton("↻  Segarkan", cardBgSoft, textMain) {
-                refresh()
-                loadDiscussions()
-            },
-            weightParams(1f)
-        )
-        root.addView(buttonRow)
-        root.addView(spacer(16))
-
-        root.addView(text("💬  Diskusi terbaru", 16f, textMain, true))
-        root.addView(spacer(8))
-        groupStatusMessage?.let {
-            root.addView(infoCard(it))
-            root.addView(spacer(10))
-        }
-        val discussions = parseDiscussions()
-        if (discussions.isEmpty()) {
-            root.addView(
-                text(
-                    "Belum ada diskusi yang tampil. Buat diskusi baru di atas, " +
-                        "atau segarkan untuk mengambil diskusi terakhir dari resepsionis.",
-                    13f, textMuted
-                )
+        root.addView(
+            text(
+                "Avatar Nero memakai gambar aslinya. Avatar Momo dan Yuki " +
+                    "sementara berupa inisial berwarna; kirim file avatar " +
+                    "asli mereka ke Nero agar bisa dipasang persis seperti " +
+                    "di chat Muse mereka.",
+                12f, waMuted
             )
-        }
-        for (discussion in discussions) {
-            root.addView(discussionCard(discussion, workers))
-            root.addView(spacer(10))
-        }
-
-        root.addView(spacer(6))
-        root.addView(adminCard(workers))
+        )
 
         val scroll = ScrollView(this).apply {
-            setBackgroundColor(bg)
+            setBackgroundColor(waChatBg)
             addView(root)
         }
         setContentView(scroll)
     }
 
-    private fun memberStripCard(worker: WorkerInfo): View {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            background = GradientDrawable().apply {
-                cornerRadius = dp(18).toFloat()
-                setColor(cardBg)
+    private fun infoActionRow(icon: String, label: String, action: () -> Unit): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(12), dp(6), dp(12))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { action() }
+        }
+        row.addView(
+            text(icon, 20f, waGreen, true).apply {
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(44), dp(32))
             }
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            layoutParams = LinearLayout.LayoutParams(dp(132), ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        row.addView(text(label, 16f, textMain))
+        return row
+    }
+
+    private fun youInfoRow(): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(10), dp(6), dp(10))
+        }
+        row.addView(
+            TextView(this).apply {
+                text = "K"
+                textSize = 20f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(darkText)
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(accent)
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(50), dp(50))
+            }
+        )
+        row.addView(spacerHorizontal(14))
+        val labels = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = weightParams(1f)
+        }
+        labels.addView(text("Kamu", 16f, textMain, true))
+        labels.addView(text("Admin grup", 13f, waMuted))
+        row.addView(labels)
+        return row
+    }
+
+    private fun memberInfoRow(worker: WorkerInfo, coordinatorId: String?): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(10), dp(6), dp(10))
             isClickable = true
             isFocusable = true
             setOnClickListener {
@@ -835,44 +1153,88 @@ class MainActivity : Activity() {
                 }
             }
         }
-        // Nama AI di atas avatar, sesuai permintaan pengguna.
-        box.addView(text(worker.name, 15f, textMain, true).apply {
-            gravity = Gravity.CENTER
-        })
-        box.addView(spacer(8))
-        box.addView(avatarWithPercent(worker, slotColor(worker)))
-        box.addView(spacer(8))
-        box.addView(statusPill(worker))
-        box.addView(spacer(6))
-        box.addView(speechBubble(worker))
-        return box
+        row.addView(avatarView(worker, 50))
+        row.addView(spacerHorizontal(14))
+        val labels = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = weightParams(1f)
+        }
+        labels.addView(text(worker.name, 16f, textMain, true))
+        val role = when {
+            !worker.registered -> "Slot kosong — ketuk untuk cara menambah akun"
+            worker.id == coordinatorId -> "Koordinator diskusi terakhir"
+            worker.id == "muse-1" -> "Ketua tim"
+            else -> "Anggota tim"
+        }
+        val limitText = when {
+            !worker.registered -> ""
+            worker.percentRemaining == null -> " • sisa limit belum dilaporkan"
+            else -> " • sisa limit ${formatPercent(worker.percentRemaining)}"
+        }
+        val statusText = when {
+            !worker.registered -> ""
+            worker.online -> " • ● online"
+            else -> " • ● offline"
+        }
+        labels.addView(text(role + statusText + limitText, 13f, waMuted))
+        val speech = speechBubble(worker)
+        labels.addView(spacer(4))
+        labels.addView(speech)
+        row.addView(labels)
+        if (worker.registered) {
+            row.addView(text("💬", 18f, waMuted))
+        }
+        return row
     }
 
-    private fun discussionCard(
-        discussion: DiscussionInfo,
-        workers: List<WorkerInfo>
-    ): View {
-        val box = card(cardBg)
-        box.isClickable = true
-        box.isFocusable = true
-        box.setOnClickListener { showDiscussionDetail(discussion.id) }
-        box.addView(text(discussion.topic, 15f, textMain, true))
-        box.addView(spacer(6))
-        val names = discussion.agentIds.joinToString(", ") { id ->
-            workers.firstOrNull { it.id == id }?.name ?: id
+    // ---------- Avatar ----------
+
+    /**
+     * Avatar anggota: Nero memakai gambar aslinya
+     * (res/drawable-nodpi/avatar_nero.png). Anggota lain sementara
+     * inisial berwarna khasnya; ganti dengan file gambar asli mereka
+     * di res/drawable-nodpi/avatar_<nama>.png lalu tambahkan cabang
+     * di sini agar persis seperti avatar chat Muse mereka.
+     */
+    private fun avatarView(worker: WorkerInfo, sizeDp: Int): View {
+        if (worker.registered && worker.id == "muse-1") {
+            return ImageView(this).apply {
+                setImageResource(R.drawable.avatar_nero)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+                contentDescription = "Avatar ${worker.name}"
+            }
         }
-        box.addView(
-            text(
-                "${discussionStatusLabel(discussion.status)} • " +
-                    "${discussion.turnsCompleted}/${discussion.maxRounds} giliran • " +
-                    "${discussion.messageCount} pesan",
-                12f, textMuted
-            )
-        )
-        box.addView(spacer(2))
-        box.addView(text("👥 $names", 12f, textMuted))
-        return box
+        val color = slotColor(worker)
+        return TextView(this).apply {
+            text = if (worker.registered) {
+                worker.name.trim().firstOrNull()?.uppercase() ?: "?"
+            } else {
+                "+"
+            }
+            textSize = (sizeDp * 0.42f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(darkText)
+            gravity = Gravity.CENTER
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(color, darken(color))
+            ).apply {
+                shape = GradientDrawable.OVAL
+                setStroke(dp(2), Color.WHITE)
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+            contentDescription = "Avatar ${worker.name}"
+        }
     }
+
+    private fun groupAvatarView(sizeDp: Int): View =
+        ImageView(this).apply {
+            setImageResource(R.drawable.avatar_group)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+            contentDescription = "Ikon grup NERO AI Studio"
+        }
 
     private fun discussionStatusLabel(status: String): String = when (status) {
         "berjalan" -> "🔄 Berjalan"
@@ -899,7 +1261,7 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(8), dp(20), dp(0))
         }
         val topicInput = EditText(this).apply {
-            hint = "Topik atau tugas untuk tim..."
+            hint = "Topik atau tugas untuk semua anggota..."
             setTextColor(textMain)
             setHintTextColor(textMuted)
             inputType = InputType.TYPE_CLASS_TEXT or
@@ -912,20 +1274,21 @@ class MainActivity : Activity() {
         container.addView(spacer(8))
         container.addView(
             text(
-                "Peserta yang dipilih akan mendapat giliran bicara, lalu " +
-                    "peserta pertama menjadi koordinator kesimpulan.",
+                "Semua peserta yang dipilih akan bergiliran menjawab, " +
+                    "lalu peserta pertama menjadi koordinator kesimpulan. " +
+                    "Balasan menunggu jadwal tiap AI, sekitar tiap 15 menit.",
                 12f, textMuted
             )
         )
-        val names = workers.map { "${animalFor(it)} ${it.name}" }.toTypedArray()
+        val names = workers.map { it.name }.toTypedArray()
         val checked = BooleanArray(workers.size) { true }
         AlertDialog.Builder(this)
-            .setTitle("➕ Diskusi grup baru")
+            .setTitle("👥 Minta semua menjawab")
             .setView(container)
             .setMultiChoiceItems(names, checked) { _, which, isChecked ->
                 checked[which] = isChecked
             }
-            .setPositiveButton("Mulai diskusi") { _, _ ->
+            .setPositiveButton("Mulai") { _, _ ->
                 val topic = topicInput.text.toString().trim()
                 val selected = workers.filterIndexed { index, _ -> checked[index] }
                 when {
@@ -943,7 +1306,9 @@ class MainActivity : Activity() {
         topic: String,
         participants: List<WorkerInfo>
     ) {
-        groupStatusMessage = "Membuat diskusi di resepsionis..."
+        groupStatusMessage = "Mengirim ke grup..."
+        lastDiscussionDetail = null
+        currentDiscussionId = null
         showGroup()
         thread {
             var error: String? = null
@@ -968,7 +1333,11 @@ class MainActivity : Activity() {
             }
             runOnUiThread {
                 groupStatusMessage = error
-                loadDiscussions(openId = newId)
+                if (newId != null) {
+                    showDiscussionDetail(newId)
+                } else if (currentScreen == "group") {
+                    showGroup()
+                }
             }
         }
     }
@@ -977,7 +1346,8 @@ class MainActivity : Activity() {
         val key = SecureKeyStore.loadKey(this)
         if (key.isNullOrEmpty()) {
             groupStatusMessage =
-                "Kunci admin belum diisi. Buka Pengaturan dan tempel kunci adminmu sekali."
+                "Kunci admin belum diisi. Ketuk menu ⋮ lalu Pengaturan, " +
+                    "tempel kunci adminmu sekali."
             if (currentScreen == "group") showGroup()
             return
         }
@@ -994,12 +1364,17 @@ class MainActivity : Activity() {
             runOnUiThread {
                 if (data != null) {
                     lastDiscussions = data
-                    if (openId == null) groupStatusMessage = null
+                    if (openId == null && currentDiscussionId == null) {
+                        groupStatusMessage = null
+                    }
                 } else {
                     groupStatusMessage = error
                 }
+                val latestId = parseDiscussions().firstOrNull()?.id
                 when {
                     openId != null -> showDiscussionDetail(openId)
+                    currentDiscussionId == null && latestId != null &&
+                        currentScreen == "group" -> showDiscussionDetail(latestId)
                     currentScreen == "group" -> showGroup()
                 }
             }
@@ -1035,208 +1410,73 @@ class MainActivity : Activity() {
     }
 
     private fun showDiscussionDetail(discussionId: String) {
-        currentScreen = "groupDetail"
         currentDiscussionId = discussionId
-        currentChatWorker = null
-        handler.removeCallbacks(pollRunnable)
-        handler.removeCallbacks(groupPollRunnable)
-        renderDiscussionDetail()
+        lastGroupSignature = ""
+        showGroup()
         loadDiscussionDetail(discussionId)
-        handler.postDelayed(groupPollRunnable, POLL_INTERVAL_MS)
     }
 
-    private fun renderDiscussionDetail() {
-        val workers = parseWorkers(lastData)
-        val detail = lastDiscussionDetail
-        val discussion = detail?.optJSONObject("discussion")
-        val topic = discussion?.optString("topic", "Diskusi grup")
-            ?: "Diskusi grup"
-        val status = discussion?.optString("status", "") ?: ""
+    private fun startGroupPolling() {
+        handler.removeCallbacks(groupPollRunnable)
+        if (currentScreen == "group") {
+            handler.postDelayed(groupPollRunnable, POLL_INTERVAL_MS)
+        }
+    }
 
-        val root = LinearLayout(this).apply {
+    private fun dateChip(label: String): View {
+        val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(bg)
-            setPadding(dp(16), dp(16), dp(16), dp(16))
+            gravity = Gravity.CENTER_HORIZONTAL
         }
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        header.addView(pillButton("←", cardBgSoft, textMain) {
-            currentDiscussionId = null
-            handler.removeCallbacks(groupPollRunnable)
-            showGroup()
-            loadDiscussions()
-        })
-        header.addView(spacerHorizontal(10))
-        val titleBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = weightParams(1f)
-        }
-        titleBox.addView(text("💬 Diskusi Grup", 20f, textMain, true))
-        if (status.isNotEmpty()) {
-            titleBox.addView(text(discussionStatusLabel(status), 12f, textMuted))
-        }
-        header.addView(titleBox)
-        header.addView(plusButton { showPlusMenu() })
-        root.addView(header)
-        root.addView(spacer(10))
-        root.addView(infoCard("📌 $topic"))
-        root.addView(spacer(10))
-
-        groupStatusMessage?.let {
-            root.addView(infoCard(it))
-            root.addView(spacer(10))
-        }
-
-        val messageBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        val messages = detail?.optJSONArray("messages")
-        if (messages == null || messages.length() == 0) {
-            messageBox.addView(
-                systemBubble("Memuat pesan diskusi dari resepsionis...")
-            )
-        } else {
-            for (i in 0 until messages.length()) {
-                val item = messages.optJSONObject(i) ?: continue
-                messageBox.addView(groupMessageBubble(item, workers))
-                messageBox.addView(spacer(8))
-            }
-        }
-
-        val tasks = detail?.optJSONArray("tasks")
-        if (tasks != null && tasks.length() > 0) {
-            messageBox.addView(spacer(4))
-            messageBox.addView(text("🧾 Status tugas diskusi", 14f, textMain, true))
-            messageBox.addView(spacer(6))
-            for (i in 0 until tasks.length()) {
-                val task = tasks.optJSONObject(i) ?: continue
-                val workerName = workers.firstOrNull {
-                    it.id == task.optString("preferred_worker_id")
-                }?.name ?: task.optString("preferred_worker_id")
-                messageBox.addView(
-                    text(
-                        "• ${taskKindLabel(task.optString("kind"))} — $workerName: " +
-                            taskStatusLabel(task.optString("status")),
-                        12f, textMuted
-                    )
-                )
-                messageBox.addView(spacer(2))
-            }
-        }
-
-        val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-            )
-            addView(messageBox)
-        }
-        root.addView(scroll)
-        root.addView(spacer(10))
-
-        val actionRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        actionRow.addView(
-            pillButton("↻  Segarkan", cardBgSoft, textMain) {
-                currentDiscussionId?.let { loadDiscussionDetail(it, manual = true) }
-            },
-            weightParams(1f)
-        )
-        actionRow.addView(spacerHorizontal(10))
-        actionRow.addView(
-            pillButton("💾  Simpan hasil", cardBgSoft, textMain) {
-                saveDiscussionToDevice()
-            },
-            weightParams(1f)
-        )
-        root.addView(actionRow)
-        root.addView(spacer(10))
-        root.addView(
-            text(
-                "💡 Tulis @nama untuk memanggil anggota tertentu, misalnya " +
-                    "@Yuki. Tanpa @nama, resepsionis memilih peserta yang " +
-                    "limitnya paling aman. Balasan menunggu jadwal pekerja, " +
-                    "sekitar tiap 15 menit.",
-                12f, yellow
-            )
-        )
-        root.addView(spacer(8))
-
-        val inputRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.BOTTOM
-        }
-        val input = EditText(this).apply {
-            hint = "Pesan untuk grup... (@nama bila perlu)"
-            setTextColor(textMain)
-            setHintTextColor(textMuted)
-            inputType = InputType.TYPE_CLASS_TEXT or
-                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
-                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-            maxLines = 4
+        wrap.addView(TextView(this).apply {
+            text = label
+            textSize = 12f
+            setTextColor(waMuted)
+            gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                cornerRadius = dp(16).toFloat()
-                setColor(cardBgSoft)
+                cornerRadius = dp(8).toFloat()
+                setColor(waHeader)
             }
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            layoutParams = weightParams(1f)
-        }
-        inputRow.addView(input)
-        inputRow.addView(spacerHorizontal(10))
-        inputRow.addView(pillButton("Kirim ➤", accent, darkText) {
-            val value = input.text.toString().trim()
-            if (value.isEmpty()) {
-                toast("Pesan masih kosong.")
-            } else {
-                input.setText("")
-                sendGroupMessage(value)
-            }
+            setPadding(dp(12), dp(4), dp(12), dp(4))
         })
-        root.addView(inputRow)
-
-        setContentView(root)
-        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        return wrap
     }
 
     private fun groupMessageBubble(item: JSONObject, workers: List<WorkerInfo>): View {
         val sender = item.optString("sender", "?")
         val content = item.optString("content", "")
         val kind = item.optString("kind", "")
+        val time = formatMessageTime(item.optString("created_at", ""))
         if (sender == "ADMIN") {
             val wrap = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.END
             }
-            wrap.addView(TextView(this).apply {
-                text = "👤 Kamu\n$content"
-                textSize = 14f
-                setTextColor(darkText)
+            val bubble = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
                 background = GradientDrawable().apply {
-                    cornerRadius = dp(16).toFloat()
-                    setColor(accent)
+                    cornerRadius = dp(10).toFloat()
+                    setColor(waBubbleOut)
                 }
-                setPadding(dp(14), dp(10), dp(14), dp(10))
+                setPadding(dp(12), dp(8), dp(12), dp(6))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { marginStart = dp(40) }
-            })
+                ).apply { marginStart = dp(56) }
+            }
+            bubble.addView(text(content, 16f, textMain))
+            if (time.isNotEmpty()) {
+                bubble.addView(
+                    text("$time  ✓✓", 11f, Color.parseColor("#A7C4BC")).apply {
+                        gravity = Gravity.END
+                    }
+                )
+            }
+            wrap.addView(bubble)
             return wrap
         }
-        if (sender == "ORCHESTRATOR" || kind == "kesimpulan" || kind == "sistem") {
-            val box = card(Color.parseColor("#24301E"))
-            box.addView(
-                text(
-                    if (kind == "kesimpulan") "🏁 Kesimpulan koordinator"
-                    else "🤖 Koordinator",
-                    13f, green, true
-                )
-            )
-            box.addView(spacer(4))
-            box.addView(text(content, 14f, textMain))
-            return box
+        if (sender == "ORCHESTRATOR" || kind == "sistem") {
+            return systemBubble(content)
         }
         val worker = workers.firstOrNull {
             it.id == item.optString("sender_worker_id") || it.name == sender
@@ -1246,33 +1486,88 @@ class MainActivity : Activity() {
             gravity = Gravity.TOP
         }
         if (worker != null) {
-            row.addView(smallAvatar(worker))
-            row.addView(spacerHorizontal(8))
+            val avatar = avatarView(worker, 34)
+            avatar.isClickable = true
+            avatar.setOnClickListener {
+                if (worker.registered) {
+                    chatReturnToGroup = true
+                    showChat(worker)
+                }
+            }
+            row.addView(avatar)
+            row.addView(spacerHorizontal(6))
         }
         val bubble = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
-                cornerRadius = dp(16).toFloat()
-                setColor(cardBgSoft)
+                cornerRadius = dp(10).toFloat()
+                setColor(
+                    if (kind == "kesimpulan") Color.parseColor("#14332A")
+                    else waBubbleIn
+                )
+                if (kind == "kesimpulan") setStroke(dp(1), waGreen)
             }
-            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setPadding(dp(12), dp(8), dp(12), dp(6))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(40) }
+            ).apply { marginEnd = dp(48) }
         }
-        bubble.addView(text(sender, 12f, accent, true))
+        val nameColor = worker?.let { slotColor(it) } ?: accent
+        bubble.addView(
+            text(
+                if (kind == "kesimpulan") "$sender • 🏁 Kesimpulan koordinator"
+                else sender,
+                13f, nameColor, true
+            ).apply {
+                if (worker != null && worker.registered) {
+                    isClickable = true
+                    setOnClickListener {
+                        chatReturnToGroup = true
+                        showChat(worker)
+                    }
+                }
+            }
+        )
         bubble.addView(spacer(2))
-        bubble.addView(text(content, 14f, textMain))
+        bubble.addView(text(content, 16f, textMain))
+        if (time.isNotEmpty()) {
+            bubble.addView(
+                text(time, 11f, waMuted).apply { gravity = Gravity.END }
+            )
+        }
         row.addView(bubble)
         return row
     }
 
+    private fun pendingReplyLabel(
+        detail: JSONObject?,
+        workers: List<WorkerInfo>
+    ): String? {
+        val tasks = detail?.optJSONArray("tasks") ?: return null
+        for (i in tasks.length() - 1 downTo 0) {
+            val task = tasks.optJSONObject(i) ?: continue
+            val status = task.optString("status", "")
+            if (status == "menunggu" || status == "diklaim" ||
+                status == "berjalan"
+            ) {
+                val name = workers.firstOrNull {
+                    it.id == task.optString("preferred_worker_id")
+                }?.name ?: task.optString("preferred_worker_id")
+                return "⏳ Menunggu balasan $name " +
+                    "(${taskKindLabel(task.optString("kind"))}, " +
+                    "${taskStatusLabel(status)}). " +
+                    "Pekerja memeriksa grup sekitar tiap 15 menit."
+            }
+        }
+        return null
+    }
+
     private fun taskKindLabel(kind: String): String = when (kind) {
-        "giliran_bicara" -> "🎤 Giliran bicara"
-        "kesimpulan" -> "🏁 Kesimpulan"
-        "pesan_admin" -> "💬 Balasan pesanmu"
-        else -> kind.ifEmpty { "Tugas" }
+        "giliran_bicara" -> "🎤 giliran bicara"
+        "kesimpulan" -> "🏁 kesimpulan"
+        "pesan_admin" -> "💬 balasan pesanmu"
+        else -> kind.ifEmpty { "tugas" }
     }
 
     private fun taskStatusLabel(status: String): String = when (status) {
@@ -1291,7 +1586,7 @@ class MainActivity : Activity() {
         val key = SecureKeyStore.loadKey(this)
         if (key.isNullOrEmpty()) {
             groupStatusMessage = "Kunci admin belum diisi."
-            if (currentScreen == "groupDetail") renderDiscussionDetail()
+            if (currentScreen == "group") showGroup()
             return
         }
         groupPolling = true
@@ -1311,26 +1606,77 @@ class MainActivity : Activity() {
             runOnUiThread {
                 if (currentDiscussionId != discussionId) return@runOnUiThread
                 if (data != null) {
+                    val signature = groupSignature(data)
                     lastDiscussionDetail = data
                     groupStatusMessage = null
+                    // Hanya gambar ulang bila ada pesan/status baru,
+                    // agar ketikan dan posisi gulir tidak terganggu.
+                    if (currentScreen == "group" &&
+                        (manual || signature != lastGroupSignature)
+                    ) {
+                        lastGroupSignature = signature
+                        showGroup()
+                    }
                 } else if (manual) {
                     groupStatusMessage = error
+                    if (currentScreen == "group") showGroup()
                 }
-                if (currentScreen == "groupDetail") renderDiscussionDetail()
             }
         }
     }
 
+    private fun groupSignature(detail: JSONObject): String {
+        val messages = detail.optJSONArray("messages")
+        val count = messages?.length() ?: 0
+        val last = if (count > 0) {
+            messages?.optJSONObject(count - 1)?.optString("content", "")
+                ?.hashCode()?.toString().orEmpty()
+        } else {
+            ""
+        }
+        val status = detail.optJSONObject("discussion")
+            ?.optString("status", "").orEmpty()
+        val tasks = detail.optJSONArray("tasks")
+        val lastTaskStatus = if (tasks != null && tasks.length() > 0) {
+            tasks.optJSONObject(tasks.length() - 1)
+                ?.optString("status", "").orEmpty()
+        } else {
+            ""
+        }
+        return "$count|$last|$status|$lastTaskStatus"
+    }
+
     private fun sendGroupMessage(value: String) {
-        val discussionId = currentDiscussionId ?: return
         val key = SecureKeyStore.loadKey(this)
         if (key.isNullOrEmpty()) {
             toast("Kunci admin belum diisi. Buka Pengaturan dulu ya.")
             showSettings()
             return
         }
-        groupStatusMessage = "Mengirim pesan ke grup..."
-        renderDiscussionDetail()
+        val discussionId = currentDiscussionId
+        if (discussionId == null) {
+            // Belum ada diskusi: pesan pertama membuka diskusi grup
+            // dengan semua anggota terdaftar sebagai peserta.
+            val participants = parseWorkers(lastData).filter { it.registered }
+            if (participants.isEmpty()) {
+                toast("Belum ada anggota terdaftar. Segarkan data dulu ya.")
+                refresh()
+                return
+            }
+            createDiscussion(key, value, participants)
+            return
+        }
+        // Tampilkan pesanmu langsung, seperti WhatsApp; salinan resmi
+        // dari resepsionis menggantikannya saat pemuatan berikutnya.
+        lastDiscussionDetail?.optJSONArray("messages")?.put(
+            JSONObject()
+                .put("sender", "ADMIN")
+                .put("content", value)
+                .put("kind", "pesan_admin")
+                .put("created_at", "")
+        )
+        lastGroupSignature = ""
+        showGroup()
         thread {
             var error: String? = null
             try {
@@ -1347,6 +1693,36 @@ class MainActivity : Activity() {
                 loadDiscussionDetail(discussionId, manual = true)
             }
         }
+    }
+
+    private fun formatMessageTime(iso: String): String {
+        val millis = parseIsoMillis(iso) ?: return ""
+        return formatClock(millis)
+    }
+
+    private fun formatMessageDate(iso: String): String {
+        val millis = parseIsoMillis(iso) ?: return ""
+        val format = SimpleDateFormat("EEEE, d MMMM yyyy", Locale("id", "ID"))
+        format.timeZone = TimeZone.getTimeZone("Asia/Jakarta")
+        return format.format(millis)
+    }
+
+    private fun parseIsoMillis(iso: String): Long? {
+        if (iso.isEmpty()) return null
+        val patterns = listOf(
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        )
+        for (pattern in patterns) {
+            try {
+                val parser = SimpleDateFormat(pattern, Locale.US)
+                parser.timeZone = TimeZone.getTimeZone("UTC")
+                return parser.parse(iso)?.time
+            } catch (e: Exception) {
+                // Coba pola berikutnya.
+            }
+        }
+        return null
     }
 
     private fun saveDiscussionToDevice() {
@@ -1486,7 +1862,7 @@ class MainActivity : Activity() {
             )
         }
         root.addView(spacer(16))
-        root.addView(pillButton("←  Kembali", cardBgSoft, textMain) { showMain() })
+        root.addView(pillButton("←  Kembali ke grup", cardBgSoft, textMain) { showGroup() })
         val scroll = ScrollView(this).apply {
             setBackgroundColor(bg)
             addView(root)
@@ -1630,13 +2006,8 @@ class MainActivity : Activity() {
     private fun closeChat() {
         currentChatWorker = null
         handler.removeCallbacks(pollRunnable)
-        if (chatReturnToGroup) {
-            chatReturnToGroup = false
-            showGroup()
-            loadDiscussions()
-        } else {
-            showMain()
-        }
+        chatReturnToGroup = false
+        showGroup()
     }
 
     private fun messageBubble(worker: WorkerInfo, message: ChatMessage): View {
@@ -1712,22 +2083,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun smallAvatar(worker: WorkerInfo): View {
-        val circle = GradientDrawable(
-            GradientDrawable.Orientation.TL_BR,
-            intArrayOf(slotColor(worker), darken(slotColor(worker)))
-        ).apply {
-            shape = GradientDrawable.OVAL
-            setStroke(dp(2), Color.WHITE)
-        }
-        return TextView(this).apply {
-            text = animalFor(worker)
-            textSize = 20f
-            gravity = Gravity.CENTER
-            background = circle
-            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
-        }
-    }
+    private fun smallAvatar(worker: WorkerInfo): View =
+        avatarView(worker, 42)
 
     private fun statusLabel(worker: WorkerInfo, message: ChatMessage): String {
         val time = formatClock(message.createdAt)
@@ -2033,8 +2390,9 @@ class MainActivity : Activity() {
                 SecureKeyStore.saveKey(this, value)
                 input.setText("")
                 toast("Kunci admin tersimpan aman.")
-                showMain()
+                showGroup()
                 refresh()
+                loadDiscussions()
             }
         })
         root.addView(spacer(10))
@@ -2044,7 +2402,7 @@ class MainActivity : Activity() {
             showSettings()
         })
         root.addView(spacer(10))
-        root.addView(pillButton("←  Kembali", cardBgSoft, textMain) { showMain() })
+        root.addView(pillButton("←  Kembali ke grup", cardBgSoft, textMain) { showGroup() })
 
         val scroll = ScrollView(this).apply {
             setBackgroundColor(bg)
@@ -2128,6 +2486,7 @@ class MainActivity : Activity() {
                 when (currentScreen) {
                     "main" -> showMain()
                     "group" -> showGroup()
+                    "groupInfo" -> showGroupInfo()
                 }
             }
         }
