@@ -1,10 +1,14 @@
 package id.nero.aistudio
 
 import android.app.Activity
+import android.content.ContentValues
 import android.app.AlertDialog
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -15,6 +19,7 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -22,6 +27,7 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
@@ -31,9 +37,12 @@ import java.util.UUID
 import kotlin.concurrent.thread
 
 /**
- * NERO AI Studio v2 — pemantau limit 10 akun Muse + chat per pekerja.
+ * NERO AI Studio v3 — ruang grup tim, pemantau limit 10 akun Muse,
+ * dan chat per pekerja.
  *
  * Data limit diambil dari resepsionis Cloudflare Worker GET /api/dashboard.
+ * Layar grup memakai GET/POST /api/discussions dan
+ * POST /api/discussions/{id}/messages untuk diskusi tim dengan @nama.
  * Tap avatar pekerja membuka layar chat: pesan dikirim sebagai tugas
  * POST /api/tasks dengan preferred_worker_id pekerja itu, lalu aplikasi
  * memantau GET /api/tasks/{id} sampai pekerja menjawab pada jadwalnya
@@ -61,6 +70,21 @@ class MainActivity : Activity() {
     private var vpnDismissed = false
     private var lastData: JSONObject? = null
     private var statusMessage: String? = null
+    private var currentScreen = "main"
+    private var chatReturnToGroup = false
+    private var lastDiscussions: JSONObject? = null
+    private var lastDiscussionDetail: JSONObject? = null
+    private var currentDiscussionId: String? = null
+    private var groupStatusMessage: String? = null
+    private var groupPolling = false
+    private val groupPollRunnable = object : Runnable {
+        override fun run() {
+            val id = currentDiscussionId ?: return
+            if (currentScreen != "groupDetail") return
+            loadDiscussionDetail(id)
+            handler.postDelayed(this, POLL_INTERVAL_MS)
+        }
+    }
 
     // Keadaan layar chat yang sedang terbuka (null bila di layar lain).
     private var currentChatWorker: WorkerInfo? = null
@@ -88,6 +112,16 @@ class MainActivity : Activity() {
         val registered: Boolean
     )
 
+    private data class DiscussionInfo(
+        val id: String,
+        val topic: String,
+        val status: String,
+        val agentIds: List<String>,
+        val maxRounds: Int,
+        val turnsCompleted: Int,
+        val messageCount: Int
+    )
+
     private data class ChatMessage(
         val role: String, // "user", "worker", atau "system"
         var text: String,
@@ -112,24 +146,36 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         handler.removeCallbacks(pollRunnable)
+        handler.removeCallbacks(groupPollRunnable)
         super.onDestroy()
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (currentChatWorker != null) {
-            closeChat()
-        } else {
-            @Suppress("DEPRECATION")
-            super.onBackPressed()
+        when {
+            currentChatWorker != null -> closeChat()
+            currentScreen == "groupDetail" -> {
+                currentDiscussionId = null
+                handler.removeCallbacks(groupPollRunnable)
+                showGroup()
+                loadDiscussions()
+            }
+            currentScreen != "main" -> showMain()
+            else -> {
+                @Suppress("DEPRECATION")
+                super.onBackPressed()
+            }
         }
     }
 
     // ---------- Layar utama ----------
 
     private fun showMain() {
+        currentScreen = "main"
         currentChatWorker = null
+        currentDiscussionId = null
         handler.removeCallbacks(pollRunnable)
+        handler.removeCallbacks(groupPollRunnable)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -146,6 +192,10 @@ class MainActivity : Activity() {
         }
 
         val workers = parseWorkers(lastData)
+        root.addView(groupEntryCard())
+        root.addView(spacer(12))
+        root.addView(taskQueueCard())
+        root.addView(spacer(12))
         root.addView(recommendationCard(workers))
         root.addView(spacer(12))
 
@@ -218,7 +268,7 @@ class MainActivity : Activity() {
         }
         titleBox.addView(text("🐱 NERO AI Studio", 24f, Color.WHITE, true))
         titleBox.addView(
-            text("Pemantau limit & chat 10 akun Muse", 13f, Color.WHITE)
+            text("Ruang grup, limit & chat 10 akun Muse", 13f, Color.WHITE)
         )
         box.addView(titleBox)
         box.addView(plusButton { showPlusMenu() })
@@ -246,7 +296,9 @@ class MainActivity : Activity() {
     private fun showPlusMenu() {
         val workers = parseWorkers(lastData)
         val options = arrayOf(
-            "➕  Tambahkan akun",
+            "👥  Buka ruang grup",
+            "➕  Diskusi grup baru",
+            "🧑  Tambahkan akun",
             "↻  Segarkan data",
             "⚙  Pengaturan kunci admin"
         )
@@ -254,9 +306,11 @@ class MainActivity : Activity() {
             .setTitle("Mau apa?")
             .setItems(options) { _, which ->
                 when (which) {
-                    0 -> showAddAccount(workers)
-                    1 -> refresh()
-                    2 -> showSettings()
+                    0 -> { showGroup(); loadDiscussions() }
+                    1 -> { showGroup(); showCreateDiscussion() }
+                    2 -> showAddAccount(workers)
+                    3 -> { refresh(); loadDiscussions() }
+                    4 -> showSettings()
                 }
             }
             .show()
@@ -268,8 +322,9 @@ class MainActivity : Activity() {
         box.addView(spacer(4))
         box.addView(
             text(
-                "Sebaiknya nyalakan VPN sebelum memakai video generator, " +
-                    "agar region yang dipakai sesuai saran.",
+                "Aplikasi tidak bisa memastikan status VPN dari dalam " +
+                    "aplikasi. Periksa VPN-mu dan nyalakan sebelum memakai " +
+                    "video generator, agar region yang dipakai sesuai saran.",
                 13f, textMuted
             )
         )
@@ -426,7 +481,7 @@ class MainActivity : Activity() {
             !worker.registered -> "Aku belum terdaftar, daftarkan aku ya! ➕" to textMuted
             worker.exhausted || (remaining != null && remaining < 10.0) ->
                 "Aku sudah mencapai batasku :(" to red
-            remaining == null -> "Aku siap membantu!" to green
+            remaining == null -> "Limitku belum dilaporkan" to textMuted
             else -> "Aku siap membantu!" to green
         }
         val shape = GradientDrawable().apply {
@@ -578,11 +633,825 @@ class MainActivity : Activity() {
         return box
     }
 
+    // ---------- Layar grup tim ----------
+
+    private fun groupEntryCard(): View {
+        val box = card(Color.parseColor("#1E2A3A"))
+        box.isClickable = true
+        box.isFocusable = true
+        box.setOnClickListener { showGroup(); loadDiscussions() }
+        box.addView(text("👥  Ruang Grup Tim", 18f, textMain, true))
+        box.addView(spacer(4))
+        box.addView(
+            text(
+                "Diskusi Nero, Momo, Yuki, dan anggota berikutnya dalam satu " +
+                    "ruang. Beri topik, pakai @nama untuk memanggil anggota, " +
+                    "lalu koordinator menyimpulkan hasilnya.",
+                13f, textMuted
+            )
+        )
+        box.addView(spacer(10))
+        box.addView(pillButton("💬  Buka ruang grup", accent, darkText) { showGroup(); loadDiscussions() })
+        return box
+    }
+
+    private fun taskQueueCard(): View {
+        val box = card(cardBg)
+        box.addView(text("🧾  Antrean Tugas", 16f, textMain, true))
+        box.addView(spacer(6))
+        val counts = lastData?.optJSONObject("task_counts")
+        if (counts == null) {
+            box.addView(
+                text(
+                    "Belum ada data antrean. Isi kunci admin lalu segarkan data.",
+                    13f, textMuted
+                )
+            )
+        } else {
+            val labels = listOf(
+                "menunggu" to "⏳ Menunggu",
+                "diklaim" to "📌 Ditugaskan",
+                "berjalan" to "🔄 Dikerjakan",
+                "selesai" to "✅ Selesai",
+                "gagal" to "❌ Gagal",
+                "menyerah" to "🏳️ Menyerah",
+                "butuh_persetujuan" to "⚠️ Butuh persetujuan"
+            )
+            val line = labels.joinToString("   ") { (key, label) ->
+                "$label: ${counts.optInt(key, 0)}"
+            }
+            box.addView(text(line, 13f, textMain))
+        }
+        return box
+    }
+
+    private fun adminCard(workers: List<WorkerInfo>): View {
+        val registered = workers.count { it.registered }
+        val box = card(cardBg)
+        box.addView(text("🛠️  Admin Tim", 16f, textMain, true))
+        box.addView(spacer(4))
+        box.addView(
+            text(
+                "$registered dari 10 anggota terdaftar. Tambah akun dilakukan " +
+                    "dengan panduan di tombol (+): buat kunci pekerja, kirim " +
+                    "hash-nya ke Nero untuk didaftarkan, lalu tempel kunci asli " +
+                    "hanya di halaman aman konektor akun baru.",
+                13f, textMuted
+            )
+        )
+        box.addView(spacer(4))
+        box.addView(
+            text(
+                "Catatan jujur: ubah nama, nonaktifkan, dan hapus anggota dari " +
+                    "aplikasi belum tersedia karena endpoint adminnya belum ada " +
+                    "di resepsionis. Untuk sekarang perubahan itu lewat Nero.",
+                12f, yellow
+            )
+        )
+        return box
+    }
+
+    private fun showGroup() {
+        currentScreen = "group"
+        currentChatWorker = null
+        handler.removeCallbacks(pollRunnable)
+        handler.removeCallbacks(groupPollRunnable)
+
+        val workers = parseWorkers(lastData)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(20), dp(16), dp(24))
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(pillButton("←", cardBgSoft, textMain) { showMain() })
+        header.addView(spacerHorizontal(10))
+        val titleBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = weightParams(1f)
+        }
+        titleBox.addView(text("👥 Ruang Grup", 24f, textMain, true))
+        titleBox.addView(
+            text(
+                "${workers.count { it.registered }} dari 10 AI terhubung • " +
+                    "ketuk avatar untuk chat pribadi",
+                12f, textMuted
+            )
+        )
+        header.addView(titleBox)
+        header.addView(plusButton { showPlusMenu() })
+        root.addView(header)
+        root.addView(spacer(14))
+
+        // Deretan anggota: nama di atas avatar, lencana limit di avatar.
+        val strip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        for (worker in workers) {
+            strip.addView(memberStripCard(worker))
+            strip.addView(spacerHorizontal(10))
+        }
+        val stripScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(strip)
+        }
+        root.addView(stripScroll)
+        root.addView(spacer(14))
+
+        root.addView(taskQueueCard())
+        root.addView(spacer(12))
+
+        val buttonRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        buttonRow.addView(
+            pillButton("➕  Diskusi baru", accent, darkText) { showCreateDiscussion() },
+            weightParams(1f)
+        )
+        buttonRow.addView(spacerHorizontal(10))
+        buttonRow.addView(
+            pillButton("↻  Segarkan", cardBgSoft, textMain) {
+                refresh()
+                loadDiscussions()
+            },
+            weightParams(1f)
+        )
+        root.addView(buttonRow)
+        root.addView(spacer(16))
+
+        root.addView(text("💬  Diskusi terbaru", 16f, textMain, true))
+        root.addView(spacer(8))
+        groupStatusMessage?.let {
+            root.addView(infoCard(it))
+            root.addView(spacer(10))
+        }
+        val discussions = parseDiscussions()
+        if (discussions.isEmpty()) {
+            root.addView(
+                text(
+                    "Belum ada diskusi yang tampil. Buat diskusi baru di atas, " +
+                        "atau segarkan untuk mengambil diskusi terakhir dari resepsionis.",
+                    13f, textMuted
+                )
+            )
+        }
+        for (discussion in discussions) {
+            root.addView(discussionCard(discussion, workers))
+            root.addView(spacer(10))
+        }
+
+        root.addView(spacer(6))
+        root.addView(adminCard(workers))
+
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(bg)
+            addView(root)
+        }
+        setContentView(scroll)
+    }
+
+    private fun memberStripCard(worker: WorkerInfo): View {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(18).toFloat()
+                setColor(cardBg)
+            }
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            layoutParams = LinearLayout.LayoutParams(dp(132), ViewGroup.LayoutParams.WRAP_CONTENT)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                if (worker.registered) {
+                    chatReturnToGroup = true
+                    showChat(worker)
+                } else {
+                    showAddAccount(parseWorkers(lastData))
+                }
+            }
+        }
+        // Nama AI di atas avatar, sesuai permintaan pengguna.
+        box.addView(text(worker.name, 15f, textMain, true).apply {
+            gravity = Gravity.CENTER
+        })
+        box.addView(spacer(8))
+        box.addView(avatarWithPercent(worker, slotColor(worker)))
+        box.addView(spacer(8))
+        box.addView(statusPill(worker))
+        box.addView(spacer(6))
+        box.addView(speechBubble(worker))
+        return box
+    }
+
+    private fun discussionCard(
+        discussion: DiscussionInfo,
+        workers: List<WorkerInfo>
+    ): View {
+        val box = card(cardBg)
+        box.isClickable = true
+        box.isFocusable = true
+        box.setOnClickListener { showDiscussionDetail(discussion.id) }
+        box.addView(text(discussion.topic, 15f, textMain, true))
+        box.addView(spacer(6))
+        val names = discussion.agentIds.joinToString(", ") { id ->
+            workers.firstOrNull { it.id == id }?.name ?: id
+        }
+        box.addView(
+            text(
+                "${discussionStatusLabel(discussion.status)} • " +
+                    "${discussion.turnsCompleted}/${discussion.maxRounds} giliran • " +
+                    "${discussion.messageCount} pesan",
+                12f, textMuted
+            )
+        )
+        box.addView(spacer(2))
+        box.addView(text("👥 $names", 12f, textMuted))
+        return box
+    }
+
+    private fun discussionStatusLabel(status: String): String = when (status) {
+        "berjalan" -> "🔄 Berjalan"
+        "selesai" -> "✅ Selesai"
+        "menunggu" -> "⏳ Menunggu AI tersedia"
+        "gagal" -> "❌ Gagal"
+        else -> status
+    }
+
+    private fun showCreateDiscussion() {
+        val workers = parseWorkers(lastData).filter { it.registered }
+        if (workers.isEmpty()) {
+            toast("Belum ada anggota terdaftar. Segarkan data dulu ya.")
+            return
+        }
+        val key = SecureKeyStore.loadKey(this)
+        if (key.isNullOrEmpty()) {
+            toast("Kunci admin belum diisi. Buka Pengaturan dulu ya.")
+            showSettings()
+            return
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(0))
+        }
+        val topicInput = EditText(this).apply {
+            hint = "Topik atau tugas untuk tim..."
+            setTextColor(textMain)
+            setHintTextColor(textMuted)
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            minLines = 3
+            maxLines = 6
+        }
+        container.addView(topicInput)
+        container.addView(spacer(8))
+        container.addView(
+            text(
+                "Peserta yang dipilih akan mendapat giliran bicara, lalu " +
+                    "peserta pertama menjadi koordinator kesimpulan.",
+                12f, textMuted
+            )
+        )
+        val names = workers.map { "${animalFor(it)} ${it.name}" }.toTypedArray()
+        val checked = BooleanArray(workers.size) { true }
+        AlertDialog.Builder(this)
+            .setTitle("➕ Diskusi grup baru")
+            .setView(container)
+            .setMultiChoiceItems(names, checked) { _, which, isChecked ->
+                checked[which] = isChecked
+            }
+            .setPositiveButton("Mulai diskusi") { _, _ ->
+                val topic = topicInput.text.toString().trim()
+                val selected = workers.filterIndexed { index, _ -> checked[index] }
+                when {
+                    topic.isEmpty() -> toast("Topik masih kosong.")
+                    selected.isEmpty() -> toast("Pilih minimal satu peserta.")
+                    else -> createDiscussion(key, topic, selected)
+                }
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun createDiscussion(
+        key: String,
+        topic: String,
+        participants: List<WorkerInfo>
+    ) {
+        groupStatusMessage = "Membuat diskusi di resepsionis..."
+        showGroup()
+        thread {
+            var error: String? = null
+            var newId: String? = null
+            try {
+                val body = JSONObject()
+                    .put("topic", topic)
+                    .put("mode", "group")
+                    .put("agent_ids", JSONArray(participants.map { it.id }))
+                    .put("coordinator_worker_id", participants.first().id)
+                    .put("max_rounds", participants.size)
+                val (code, response) = httpRequest("POST", "/api/discussions", key, body)
+                if (code in 200..299) {
+                    newId = JSONObject(response)
+                        .optJSONObject("discussion")?.optString("id", "")
+                        ?.ifEmpty { null }
+                } else {
+                    error = httpErrorLabel(code, response)
+                }
+            } catch (e: Exception) {
+                error = "Resepsionis tidak terjangkau. Periksa koneksi atau VPN."
+            }
+            runOnUiThread {
+                groupStatusMessage = error
+                loadDiscussions(openId = newId)
+            }
+        }
+    }
+
+    private fun loadDiscussions(openId: String? = null) {
+        val key = SecureKeyStore.loadKey(this)
+        if (key.isNullOrEmpty()) {
+            groupStatusMessage =
+                "Kunci admin belum diisi. Buka Pengaturan dan tempel kunci adminmu sekali."
+            if (currentScreen == "group") showGroup()
+            return
+        }
+        thread {
+            var error: String? = null
+            var data: JSONObject? = null
+            try {
+                val (code, body) = httpRequest("GET", "/api/discussions", key, null)
+                if (code in 200..299) data = JSONObject(body)
+                else error = httpErrorLabel(code, body)
+            } catch (e: Exception) {
+                error = "Resepsionis tidak terjangkau. Periksa koneksi atau VPN."
+            }
+            runOnUiThread {
+                if (data != null) {
+                    lastDiscussions = data
+                    if (openId == null) groupStatusMessage = null
+                } else {
+                    groupStatusMessage = error
+                }
+                when {
+                    openId != null -> showDiscussionDetail(openId)
+                    currentScreen == "group" -> showGroup()
+                }
+            }
+        }
+    }
+
+    private fun parseDiscussions(): List<DiscussionInfo> {
+        val array = lastDiscussions?.optJSONArray("discussions")
+            ?: return emptyList()
+        val list = mutableListOf<DiscussionInfo>()
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            val agents = item.optJSONArray("agent_ids")
+            val agentIds = mutableListOf<String>()
+            if (agents != null) {
+                for (j in 0 until agents.length()) {
+                    agentIds.add(agents.optString(j))
+                }
+            }
+            list.add(
+                DiscussionInfo(
+                    id = item.optString("id"),
+                    topic = item.optString("topic", "(tanpa topik)"),
+                    status = item.optString("status", ""),
+                    agentIds = agentIds,
+                    maxRounds = item.optInt("max_rounds", 0),
+                    turnsCompleted = item.optInt("turns_completed", 0),
+                    messageCount = item.optInt("message_count", 0)
+                )
+            )
+        }
+        return list
+    }
+
+    private fun showDiscussionDetail(discussionId: String) {
+        currentScreen = "groupDetail"
+        currentDiscussionId = discussionId
+        currentChatWorker = null
+        handler.removeCallbacks(pollRunnable)
+        handler.removeCallbacks(groupPollRunnable)
+        renderDiscussionDetail()
+        loadDiscussionDetail(discussionId)
+        handler.postDelayed(groupPollRunnable, POLL_INTERVAL_MS)
+    }
+
+    private fun renderDiscussionDetail() {
+        val workers = parseWorkers(lastData)
+        val detail = lastDiscussionDetail
+        val discussion = detail?.optJSONObject("discussion")
+        val topic = discussion?.optString("topic", "Diskusi grup")
+            ?: "Diskusi grup"
+        val status = discussion?.optString("status", "") ?: ""
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(pillButton("←", cardBgSoft, textMain) {
+            currentDiscussionId = null
+            handler.removeCallbacks(groupPollRunnable)
+            showGroup()
+            loadDiscussions()
+        })
+        header.addView(spacerHorizontal(10))
+        val titleBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = weightParams(1f)
+        }
+        titleBox.addView(text("💬 Diskusi Grup", 20f, textMain, true))
+        if (status.isNotEmpty()) {
+            titleBox.addView(text(discussionStatusLabel(status), 12f, textMuted))
+        }
+        header.addView(titleBox)
+        header.addView(plusButton { showPlusMenu() })
+        root.addView(header)
+        root.addView(spacer(10))
+        root.addView(infoCard("📌 $topic"))
+        root.addView(spacer(10))
+
+        groupStatusMessage?.let {
+            root.addView(infoCard(it))
+            root.addView(spacer(10))
+        }
+
+        val messageBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val messages = detail?.optJSONArray("messages")
+        if (messages == null || messages.length() == 0) {
+            messageBox.addView(
+                systemBubble("Memuat pesan diskusi dari resepsionis...")
+            )
+        } else {
+            for (i in 0 until messages.length()) {
+                val item = messages.optJSONObject(i) ?: continue
+                messageBox.addView(groupMessageBubble(item, workers))
+                messageBox.addView(spacer(8))
+            }
+        }
+
+        val tasks = detail?.optJSONArray("tasks")
+        if (tasks != null && tasks.length() > 0) {
+            messageBox.addView(spacer(4))
+            messageBox.addView(text("🧾 Status tugas diskusi", 14f, textMain, true))
+            messageBox.addView(spacer(6))
+            for (i in 0 until tasks.length()) {
+                val task = tasks.optJSONObject(i) ?: continue
+                val workerName = workers.firstOrNull {
+                    it.id == task.optString("preferred_worker_id")
+                }?.name ?: task.optString("preferred_worker_id")
+                messageBox.addView(
+                    text(
+                        "• ${taskKindLabel(task.optString("kind"))} — $workerName: " +
+                            taskStatusLabel(task.optString("status")),
+                        12f, textMuted
+                    )
+                )
+                messageBox.addView(spacer(2))
+            }
+        }
+
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            addView(messageBox)
+        }
+        root.addView(scroll)
+        root.addView(spacer(10))
+
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        actionRow.addView(
+            pillButton("↻  Segarkan", cardBgSoft, textMain) {
+                currentDiscussionId?.let { loadDiscussionDetail(it, manual = true) }
+            },
+            weightParams(1f)
+        )
+        actionRow.addView(spacerHorizontal(10))
+        actionRow.addView(
+            pillButton("💾  Simpan hasil", cardBgSoft, textMain) {
+                saveDiscussionToDevice()
+            },
+            weightParams(1f)
+        )
+        root.addView(actionRow)
+        root.addView(spacer(10))
+        root.addView(
+            text(
+                "💡 Tulis @nama untuk memanggil anggota tertentu, misalnya " +
+                    "@Yuki. Tanpa @nama, resepsionis memilih peserta yang " +
+                    "limitnya paling aman. Balasan menunggu jadwal pekerja, " +
+                    "sekitar tiap 15 menit.",
+                12f, yellow
+            )
+        )
+        root.addView(spacer(8))
+
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+        }
+        val input = EditText(this).apply {
+            hint = "Pesan untuk grup... (@nama bila perlu)"
+            setTextColor(textMain)
+            setHintTextColor(textMuted)
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            maxLines = 4
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(cardBgSoft)
+            }
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            layoutParams = weightParams(1f)
+        }
+        inputRow.addView(input)
+        inputRow.addView(spacerHorizontal(10))
+        inputRow.addView(pillButton("Kirim ➤", accent, darkText) {
+            val value = input.text.toString().trim()
+            if (value.isEmpty()) {
+                toast("Pesan masih kosong.")
+            } else {
+                input.setText("")
+                sendGroupMessage(value)
+            }
+        })
+        root.addView(inputRow)
+
+        setContentView(root)
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun groupMessageBubble(item: JSONObject, workers: List<WorkerInfo>): View {
+        val sender = item.optString("sender", "?")
+        val content = item.optString("content", "")
+        val kind = item.optString("kind", "")
+        if (sender == "ADMIN") {
+            val wrap = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.END
+            }
+            wrap.addView(TextView(this).apply {
+                text = "👤 Kamu\n$content"
+                textSize = 14f
+                setTextColor(darkText)
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(16).toFloat()
+                    setColor(accent)
+                }
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(40) }
+            })
+            return wrap
+        }
+        if (sender == "ORCHESTRATOR" || kind == "kesimpulan" || kind == "sistem") {
+            val box = card(Color.parseColor("#24301E"))
+            box.addView(
+                text(
+                    if (kind == "kesimpulan") "🏁 Kesimpulan koordinator"
+                    else "🤖 Koordinator",
+                    13f, green, true
+                )
+            )
+            box.addView(spacer(4))
+            box.addView(text(content, 14f, textMain))
+            return box
+        }
+        val worker = workers.firstOrNull {
+            it.id == item.optString("sender_worker_id") || it.name == sender
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+        }
+        if (worker != null) {
+            row.addView(smallAvatar(worker))
+            row.addView(spacerHorizontal(8))
+        }
+        val bubble = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(cardBgSoft)
+            }
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(40) }
+        }
+        bubble.addView(text(sender, 12f, accent, true))
+        bubble.addView(spacer(2))
+        bubble.addView(text(content, 14f, textMain))
+        row.addView(bubble)
+        return row
+    }
+
+    private fun taskKindLabel(kind: String): String = when (kind) {
+        "giliran_bicara" -> "🎤 Giliran bicara"
+        "kesimpulan" -> "🏁 Kesimpulan"
+        "pesan_admin" -> "💬 Balasan pesanmu"
+        else -> kind.ifEmpty { "Tugas" }
+    }
+
+    private fun taskStatusLabel(status: String): String = when (status) {
+        "menunggu" -> "⏳ menunggu"
+        "diklaim" -> "📌 ditugaskan"
+        "berjalan" -> "🔄 dikerjakan"
+        "selesai" -> "✅ selesai"
+        "gagal" -> "❌ gagal"
+        "menyerah" -> "🏳️ menyerah"
+        "butuh_persetujuan" -> "⚠️ butuh persetujuanmu"
+        else -> status
+    }
+
+    private fun loadDiscussionDetail(discussionId: String, manual: Boolean = false) {
+        if (groupPolling) return
+        val key = SecureKeyStore.loadKey(this)
+        if (key.isNullOrEmpty()) {
+            groupStatusMessage = "Kunci admin belum diisi."
+            if (currentScreen == "groupDetail") renderDiscussionDetail()
+            return
+        }
+        groupPolling = true
+        thread {
+            var error: String? = null
+            var data: JSONObject? = null
+            try {
+                val (code, body) = httpRequest(
+                    "GET", "/api/discussions/$discussionId", key, null
+                )
+                if (code in 200..299) data = JSONObject(body)
+                else error = httpErrorLabel(code, body)
+            } catch (e: Exception) {
+                error = "Resepsionis tidak terjangkau."
+            }
+            groupPolling = false
+            runOnUiThread {
+                if (currentDiscussionId != discussionId) return@runOnUiThread
+                if (data != null) {
+                    lastDiscussionDetail = data
+                    groupStatusMessage = null
+                } else if (manual) {
+                    groupStatusMessage = error
+                }
+                if (currentScreen == "groupDetail") renderDiscussionDetail()
+            }
+        }
+    }
+
+    private fun sendGroupMessage(value: String) {
+        val discussionId = currentDiscussionId ?: return
+        val key = SecureKeyStore.loadKey(this)
+        if (key.isNullOrEmpty()) {
+            toast("Kunci admin belum diisi. Buka Pengaturan dulu ya.")
+            showSettings()
+            return
+        }
+        groupStatusMessage = "Mengirim pesan ke grup..."
+        renderDiscussionDetail()
+        thread {
+            var error: String? = null
+            try {
+                val body = JSONObject().put("message", value)
+                val (code, response) = httpRequest(
+                    "POST", "/api/discussions/$discussionId/messages", key, body
+                )
+                if (code !in 200..299) error = httpErrorLabel(code, response)
+            } catch (e: Exception) {
+                error = "Resepsionis tidak terjangkau. Periksa koneksi atau VPN."
+            }
+            runOnUiThread {
+                groupStatusMessage = error
+                loadDiscussionDetail(discussionId, manual = true)
+            }
+        }
+    }
+
+    private fun saveDiscussionToDevice() {
+        val detail = lastDiscussionDetail
+        if (detail == null) {
+            toast("Belum ada hasil diskusi untuk disimpan.")
+            return
+        }
+        val discussion = detail.optJSONObject("discussion")
+        val topic = discussion?.optString("topic", "Diskusi grup") ?: "Diskusi grup"
+        val builder = StringBuilder()
+        builder.appendLine("NERO AI Studio — Hasil Diskusi Grup")
+        builder.appendLine()
+        builder.appendLine("Topik: $topic")
+        builder.appendLine(
+            "Status: " + discussionStatusLabel(
+                discussion?.optString("status", "") ?: ""
+            )
+        )
+        builder.appendLine()
+        val messages = detail.optJSONArray("messages")
+        if (messages != null) {
+            for (i in 0 until messages.length()) {
+                val item = messages.optJSONObject(i) ?: continue
+                builder.appendLine("${item.optString("sender", "?")}:")
+                builder.appendLine(item.optString("content", ""))
+                builder.appendLine()
+            }
+        }
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US)
+            .format(System.currentTimeMillis())
+        saveTextToDevice("nero-diskusi-$stamp.txt", builder.toString())
+    }
+
+    private fun saveChatToDevice(worker: WorkerInfo) {
+        val messages = loadChat(worker.id)
+        if (messages.isEmpty()) {
+            toast("Belum ada percakapan untuk disimpan.")
+            return
+        }
+        val builder = StringBuilder()
+        builder.appendLine("NERO AI Studio — Chat dengan ${worker.name}")
+        builder.appendLine()
+        for (message in messages) {
+            val who = when (message.role) {
+                "user" -> "Kamu"
+                "worker" -> worker.name
+                else -> "Sistem"
+            }
+            builder.appendLine("$who:")
+            builder.appendLine(message.text)
+            builder.appendLine()
+        }
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US)
+            .format(System.currentTimeMillis())
+        saveTextToDevice("nero-chat-${worker.id}-$stamp.txt", builder.toString())
+    }
+
+    private fun saveTextToDevice(fileName: String, content: String) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                }
+                val uri = contentResolver.insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
+                ) ?: throw IllegalStateException("URI kosong")
+                contentResolver.openOutputStream(uri)?.use {
+                    it.write(content.toByteArray(Charsets.UTF_8))
+                } ?: throw IllegalStateException("Stream kosong")
+                toast("💾 Tersimpan di folder Download: $fileName")
+            } else {
+                val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                    ?: filesDir
+                File(dir, fileName).writeText(content, Charsets.UTF_8)
+                toast("💾 Tersimpan: ${File(dir, fileName).absolutePath}")
+            }
+        } catch (e: Exception) {
+            toast("Gagal menyimpan file: ${e.message}")
+        }
+    }
+
+    private fun httpErrorLabel(code: Int, body: String): String {
+        val serverMessage = try {
+            JSONObject(body).optString("error", "")
+        } catch (e: Exception) {
+            ""
+        }
+        return when {
+            code == 401 || code == 403 ->
+                "Kunci admin ditolak resepsionis. Periksa kunci di Pengaturan."
+            serverMessage.isNotEmpty() -> "Resepsionis: $serverMessage"
+            else -> "Resepsionis menjawab dengan kode $code."
+        }
+    }
+
     // ---------- Layar tambah akun ----------
 
     private fun showAddAccount(workers: List<WorkerInfo>) {
+        currentScreen = "add"
         currentChatWorker = null
         handler.removeCallbacks(pollRunnable)
+        handler.removeCallbacks(groupPollRunnable)
         val nextSlot = workers.firstOrNull { !it.registered }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -628,8 +1497,10 @@ class MainActivity : Activity() {
     // ---------- Layar chat per pekerja ----------
 
     private fun showChat(worker: WorkerInfo) {
+        currentScreen = "chat"
         currentChatWorker = worker
         handler.removeCallbacks(pollRunnable)
+        handler.removeCallbacks(groupPollRunnable)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -697,9 +1568,23 @@ class MainActivity : Activity() {
         root.addView(scroll)
         root.addView(spacer(10))
 
-        root.addView(pillButton("↻  Periksa jawaban sekarang", cardBgSoft, textMain) {
-            checkPendingChat(worker, manual = true)
-        })
+        val chatActionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        chatActionRow.addView(
+            pillButton("↻  Periksa jawaban", cardBgSoft, textMain) {
+                checkPendingChat(worker, manual = true)
+            },
+            weightParams(1f)
+        )
+        chatActionRow.addView(spacerHorizontal(10))
+        chatActionRow.addView(
+            pillButton("💾  Simpan chat", cardBgSoft, textMain) {
+                saveChatToDevice(worker)
+            },
+            weightParams(1f)
+        )
+        root.addView(chatActionRow)
         root.addView(spacer(10))
 
         val inputRow = LinearLayout(this).apply {
@@ -745,7 +1630,13 @@ class MainActivity : Activity() {
     private fun closeChat() {
         currentChatWorker = null
         handler.removeCallbacks(pollRunnable)
-        showMain()
+        if (chatReturnToGroup) {
+            chatReturnToGroup = false
+            showGroup()
+            loadDiscussions()
+        } else {
+            showMain()
+        }
     }
 
     private fun messageBubble(worker: WorkerInfo, message: ChatMessage): View {
@@ -1095,8 +1986,10 @@ class MainActivity : Activity() {
     // ---------- Layar pengaturan ----------
 
     private fun showSettings() {
+        currentScreen = "settings"
         currentChatWorker = null
         handler.removeCallbacks(pollRunnable)
+        handler.removeCallbacks(groupPollRunnable)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bg)
@@ -1201,11 +2094,11 @@ class MainActivity : Activity() {
         if (key.isNullOrEmpty()) {
             statusMessage =
                 "Kunci admin belum diisi. Buka Pengaturan dan tempel kunci adminmu sekali."
-            showMain()
+            if (currentScreen == "main") showMain()
             return
         }
         statusMessage = "Mengambil data dari resepsionis..."
-        showMain()
+        if (currentScreen == "main") showMain()
         thread {
             var message: String? = null
             var data: JSONObject? = null
@@ -1232,7 +2125,10 @@ class MainActivity : Activity() {
                 } else {
                     statusMessage = message
                 }
-                if (currentChatWorker == null) showMain()
+                when (currentScreen) {
+                    "main" -> showMain()
+                    "group" -> showGroup()
+                }
             }
         }
     }
